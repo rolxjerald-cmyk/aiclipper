@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Clipper</title>
+<style>
+ body{font-family:system-ui,Arial,sans-serif;background:#0f1014;color:#eee;max-width:720px;margin:auto;padding:20px}
+ h1{margin:0 0 4px} p{color:#aaa}
+ .box{background:#1a1c23;border-radius:12px;padding:16px;margin:14px 0}
+ label{display:inline-block;margin:6px 14px 6px 0}
+ input,select,textarea{background:#0f1014;color:#eee;border:1px solid #444;border-radius:6px;padding:6px}
+ input[type=number]{width:70px} textarea{width:100%;box-sizing:border-box}
+ button{background:#ffd60a;color:#000;border:0;border-radius:8px;padding:10px 18px;font-weight:700;cursor:pointer}
+ button:disabled{opacity:.4;cursor:default}
+ #status{color:#ffd60a;min-height:1.4em}
+ canvas,video.out{width:240px;border-radius:10px;background:#000;display:block;margin:8px 0}
+ a{color:#ffd60a}
+</style>
+</head>
+<body>
+<h1>AI Clipper</h1>
+<p>Libre. Sa browser mo lang tumatakbo, hindi ina-upload ang video. Gamitin ang Chrome o Edge.</p>
+
+<div class="box">
+  <b>1. Pumili ng video</b> (mas okay kung wala pang 15 minuto)<br><br>
+  <input type="file" id="file" accept="video/*">
+</div>
+
+<div class="box">
+  <b>2. Settings</b><br>
+  <label>Ilang clips <input type="number" id="count" value="3" min="1" max="10"></label>
+  <label>Min seconds <input type="number" id="min" value="20" min="5"></label>
+  <label>Max seconds <input type="number" id="max" value="45" min="10"></label><br>
+  <label>Language <select id="lang"><option value="english">English</option><option value="tagalog">Tagalog</option></select></label>
+  <label>Style <select id="style"><option value="streamer">Streamer (malaking captions)</option><option value="story">Story (title + itim na taas/baba)</option></select></label>
+  <label>Tag sa baba <input id="tag" placeholder="@pangalan mo"></label><br>
+  <label>Layout <select id="layout"><option value="auto">Auto (app ang pipili)</option><option value="blur">Blurred background</option><option value="crop">Crop</option></select></label>
+  <label><input type="checkbox" id="jump" checked> Jump cuts (putulin ang pauses)</label>
+</div>
+
+<div class="box">
+  <b>Campaign rules</b><br><br>
+  <input id="doc" placeholder="I-paste ang Google Doc link" style="width:100%;box-sizing:border-box"><br><br>
+  <input id="key" type="password" placeholder="Google API key (isang beses lang)" style="width:100%;box-sizing:border-box"><br><br>
+  <button id="load" type="button">Basahin ang rules</button>
+  <p id="ruleStatus"></p>
+  <textarea id="rules" rows="6" placeholder="Lalabas dito ang rules. Pwede ring i-paste mismo ang text."></textarea>
+  <p>Bawal na salita, hiwalayan ng comma (i-check mo ito)</p>
+  <textarea id="banned" rows="2" placeholder="casino, gambling"></textarea>
+</div>
+
+<div class="box">
+  <b>Sound library</b> (isang beses lang mag-upload, naka-save na)<br><br>
+  <label>Magdagdag ng SFX <input type="file" id="sfx" accept="audio/*" multiple></label><br>
+  <label>Background music <input type="file" id="music" accept="audio/*"></label><br>
+  <label>Lakas ng music <input type="range" id="vol" min="0" max="0.6" step="0.02" value="0.18"></label>
+  <br><label>Pictures / memes <input type="file" id="pics" accept="image/*" multiple></label>
+  <p>Lalabas ang picture kapag sinabi ang pangalan nito. Halimbawa: <b>money.png</b> lalabas sa salitang "money".</p>
+  <div id="lib"></div>
+  <p>Kumuha ng SFX sa <a href="https://www.myinstants.com" target="_blank" rel="noopener">MyInstants</a>, i-download, tapos idagdag dito. Piliin ang uri ng bawat isa para alam ng app kung kailan gagamitin.</p>
+</div>
+
+<button id="find" disabled>3. Find clips</button>
+<div id="status"></div>
+<div id="list"></div>
+<canvas id="stage" width="1080" height="1920" hidden></canvas>
+
+<script id="worker" type="text/plain">
+import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.1";
+onmessage = async ({ data }) => {
+  try {
+    const progress = p => { if (p.status === "progress") postMessage({ status: `Downloading speech model: ${p.file} ${Math.round(p.progress)}%` }); };
+    const load = (device, dtype) => pipeline("automatic-speech-recognition", "onnx-community/whisper-base_timestamped", { device, dtype, progress_callback: progress });
+    let asr;
+    try {
+      if (!navigator.gpu || !(await navigator.gpu.requestAdapter())) throw new Error("no WebGPU");
+      asr = await load("webgpu", { encoder_model: "fp32", decoder_model_merged: "q4" });
+    } catch (e) { asr = await load("wasm", "q8"); }
+    postMessage({ status: "Transcribing... huwag isara ang tab (matagal ito sa mahabang video)" });
+    const out = await asr(data.audio, { language: data.language, return_timestamps: "word", chunk_length_s: 30, stride_length_s: 5 });
+    postMessage({ words: out.chunks.map(c => ({ w: c.text.trim(), s: c.timestamp[0], e: c.timestamp[1] ?? c.timestamp[0] + 0.3 })).filter(w => w.w) });
+  } catch (e) { postMessage({ error: String(e.message || e) }); }
+};
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $("status").textContent = t;
+let file, words = [], levels = [], normal = 0;
+const STEP = 0.05;                       // one loudness reading every 50 ms
+
+$("file").onchange = e => { file = e.target.files[0]; $("find").disabled = !file; $("list").innerHTML = ""; };
+
+async function readAudio() {
+  const ctx = new AudioContext({ sampleRate: 16000 });
+  try {
+    const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+    const data = new Float32Array(buf.length);
+    for (let c = 0; c < buf.numberOfChannels; c++)
+      buf.getChannelData(c).forEach((v, i) => data[i] += v / buf.numberOfChannels);
+    return data;
+  } finally { ctx.close(); }
+}
+
+function measure(audio) {
+  const n = 16000 * STEP, out = [];
+  for (let i = 0; i < audio.length; i += n) {
+    let sum = 0, len = Math.min(n, audio.length - i);
+    for (let j = i; j < i + len; j++) sum += audio[j] * audio[j];
+    out.push(Math.sqrt(sum / len));
+  }
+  return out;
+}
+
+function transcribe(audio, language) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(new Blob([$("worker").textContent], { type: "text/javascript" }));
+    const w = new Worker(url, { type: "module" });
+    const done = () => { w.terminate(); URL.revokeObjectURL(url); };
+    w.onmessage = ({ data }) => {
+      if (data.status) say(data.status);
+      if (data.words) { done(); resolve(data.words); }
+      if (data.error) { done(); reject(new Error(data.error)); }
+    };
+    w.onerror = () => { done(); reject(new Error("Hindi ma-load ang speech model. Check ang internet.")); };
+    w.postMessage({ audio, language }, [audio.buffer]);
+  });
+}
+
+const loud = (s, e) => {
+  const part = levels.slice(Math.floor(s / STEP), Math.ceil(e / STEP));
+  return part.length ? part.reduce((a, b) => a + b, 0) / part.length : 0;
+};
+
+function pickClips(duration, count, min, max, banned) {
+  // clips start at the beginning of a sentence and end at the end of one
+  const starts = [0], ends = [];
+  words.forEach((w, i) => {
+    const next = words[i + 1];
+    if (/[.!?]$/.test(w.w) || !next || next.s - w.e > 0.7) { ends.push(i); if (next) starts.push(i + 1); }
+  });
+  const hook = /^(why|how|never|secret|crazy|insane|money|best|worst|stop|wait|what|nobody|actually|biggest|grabe|bakit|paano)$/i;
+  const found = [];
+  if (words.length) for (const a of starts) {
+    for (const b of ends) {
+      const s = Math.max(words[a].s - 0.15, 0), e = Math.min(words[b].e + 0.25, duration);
+      if (b < a || e - s < min) continue;
+      if (e - s > max) break;
+      const part = words.slice(a, b + 1), text = part.map(w => w.w).join(" ");
+      const hooks = part.slice(0, 12).filter(w => hook.test(w.w.replace(/[^\p{L}]/gu, ""))).length;
+      const score = loud(s, e) / (normal || 1) * 40 + hooks * 12 + (text.match(/[!?]/g) || []).length * 4 + part.length / (e - s) * 6;
+      found.push({ s, e, text, score });
+    }
+  }
+  if (!found.length) {                    // little or no speech: take the loudest parts
+    const len = Math.min(max, duration);
+    for (let s = 0; s + len <= duration + 0.01; s += 2)
+      found.push({ s, e: Math.min(s + len, duration), score: loud(s, s + len), text: words.filter(w => w.e > s && w.s < s + len).map(w => w.w).join(" ") });
+  }
+  const chosen = [];
+  for (const c of found.sort((a, b) => b.score - a.score)) {
+    const low = c.text.toLowerCase();
+    if (banned.some(x => low.includes(x))) continue;
+    if (chosen.every(o => c.e <= o.s || c.s >= o.e)) chosen.push(c);
+    if (chosen.length === count) break;
+  }
+  return chosen;
+}
+
+$("find").onclick = async () => {
+  const count = +$("count").value, min = +$("min").value, max = +$("max").value;
+  if (!(count >= 1 && min > 0 && max >= min)) return say("Ayusin ang settings: dapat mas malaki ang max kaysa min.");
+  $("find").disabled = true; $("list").innerHTML = "";
+  try {
+    say("Binabasa ang audio...");
+    const audio = await readAudio(), duration = audio.length / 16000;
+    levels = measure(audio);
+    const sorted = [...levels].sort((a, b) => a - b);
+    normal = sorted[Math.floor(sorted.length * 0.6)];
+    words = await transcribe(audio, $("lang").value);
+    const banned = $("banned").value.toLowerCase().split(",").map(x => x.trim()).filter(Boolean);
+    const clips = pickClips(duration, count, min, max, banned);
+    say(clips.length ? `May ${clips.length} clips. Pindutin ang "Make clip".` : "Walang clip na pumasa. Check ang settings at banned words.");
+    clips.forEach(show);
+  } catch (e) { say("ERROR: " + (e.message || "Hindi mabasa ang audio ng video. Subukan ang MP4.")); }
+  $("find").disabled = false;
+};
+
+function show(clip, i) {
+  const box = document.createElement("div"); box.className = "box";
+  const title = document.createElement("b"), text = document.createElement("p"), btn = document.createElement("button");
+  title.textContent = `Clip ${i + 1}: ${clip.s.toFixed(0)}s to ${clip.e.toFixed(0)}s`;
+  text.textContent = clip.text.slice(0, 220) || "(walang salita)";
+  btn.textContent = "Make clip"; btn.className = "make";
+  btn.onclick = async () => {
+    document.querySelectorAll(".make,#find,#file").forEach(x => x.disabled = true);
+    try {
+      say("Ginagawa ang clip... HUWAG lumipat ng tab.");
+      const { blob, ext } = await render(clip);
+      const url = URL.createObjectURL(blob), v = document.createElement("video"), a = document.createElement("a");
+      v.src = url; v.controls = true; v.className = "out";
+      a.href = url; a.download = `clip_${i + 1}.${ext}`; a.textContent = "Download clip";
+      box.append(v, a); btn.remove(); say("Tapos na!");
+    } catch (e) { say("ERROR: " + e.message); }
+    document.querySelectorAll(".make,#find,#file").forEach(x => x.disabled = false);
+  };
+  clip.plan = planSounds(clip);
+  const hook = document.createElement("input");
+  hook.style.cssText = "width:100%;box-sizing:border-box;margin-bottom:8px";
+  hook.value = (clip.text.split(/(?<=[.!?])\s/)[0] || "").split(" ").slice(0, 8).join(" ");
+  hook.placeholder = "Hook title sa taas ng video (pwedeng may emoji)";
+  clip.hook = hook.value; hook.oninput = () => clip.hook = hook.value;
+  box.append(title, text, "Hook title:", hook, planEditor(clip), btn); $("list").append(box);
+}
+
+// ---- campaign rules --------------------------------------------------------
+function parseRules(text) {
+  const out = {}, unit = u => /^m/i.test(u) ? 60 : 1;
+  const U = "(seconds?|secs?|s|minutes?|mins?)\\b";
+  const find = re => text.match(new RegExp(re, "i"));
+  let m = find(`(\\d+)\\s*(?:${U})?\\s*(?:-|–|—|to)\\s*(\\d+)\\s*${U}`);
+  if (m) { out.min = m[1] * unit(m[2] || m[4]); out.max = m[3] * unit(m[4]); }
+  if ((m = find(`(?:at least|minimum(?: of)?|min\\.?|no shorter than)\\D{0,12}?(\\d+)\\s*${U}`))) out.min = m[1] * unit(m[2]);
+  if ((m = find(`(?:at most|maximum(?: of)?|max\\.?|no longer than|up to|under)\\D{0,12}?(\\d+)\\s*${U}`))) out.max = m[1] * unit(m[2]);
+  const bad = text.match(/(?:banned|forbidden|prohibited|blacklisted)(?: words?| terms?)?\s*:\s*(.+)/i);
+  if (bad) out.banned = bad[1].replace(/["“”.]/g, "").trim();
+  return out;
+}
+
+function applyRules() {
+  const r = parseRules($("rules").value), found = [];
+  if (r.min) { $("min").value = r.min; found.push(`min ${r.min}s`); }
+  if (r.max) { $("max").value = r.max; found.push(`max ${r.max}s`); }
+  if (r.banned) { $("banned").value = r.banned; found.push("bawal na salita"); }
+  $("ruleStatus").textContent = (found.length ? "Na-set: " + found.join(", ") + ". " : "Walang nakitang haba o bawal na salita, ikaw ang mag-set. ") + "Basahin pa rin ang buong rules.";
+}
+$("rules").onchange = applyRules;
+
+try { $("key").value = localStorage.getItem("key") || ""; $("doc").value = localStorage.getItem("doc") || ""; } catch {}
+
+$("load").onclick = async () => {
+  const link = $("doc").value.trim(), key = $("key").value.trim();
+  const id = link.match(/\/document\/d\/([\w-]{20,})/)?.[1];
+  const tell = t => $("ruleStatus").textContent = t;
+  if (!id) return tell("Hindi ito Google Doc link. Dapat may /document/d/ sa link.");
+  if (!key) return tell("Kulang ang API key.");
+  tell("Binabasa...");
+  try {
+    const res = await fetch(`https://www.googleapis.com/drive/v3/files/${id}/export?mimeType=text/plain&key=${encodeURIComponent(key)}`);
+    if (!res.ok) {
+      const why = await res.json().then(j => j.error.message).catch(() => res.status);
+      return tell(`Hindi nabasa (${why}). Check: "Anyone with the link" ang doc, at naka-enable ang Google Drive API.`);
+    }
+    $("rules").value = (await res.text()).replace(/^\uFEFF/, "").trim();
+    try { localStorage.setItem("key", key); localStorage.setItem("doc", link); } catch {}
+    applyRules();
+  } catch { tell("Hindi maabot ang Google. Check ang internet, o i-paste ang text sa box."); }
+};
+
+// ---- sounds ----------------------------------------------------------------
+const KINDS = { whoosh: /whoosh|swoosh|swish/i, boom: /boom|bass|impact|vine/i, pop: /pop|ding|click|glock/i, camera: /camera|shutter|flash/i, riser: /ris(er|e|ing)/i };
+let library = [];                       // saved SFX and music: {id, name, kind, blob}
+const database = new Promise((ok, no) => {
+  const r = indexedDB.open("aiclipper", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("sounds", { keyPath: "id", autoIncrement: true });
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+});
+async function store(mode, action) {
+  const db = await database;
+  return new Promise((ok, no) => {
+    const tx = db.transaction("sounds", mode), req = action(tx.objectStore("sounds"));
+    tx.oncomplete = () => ok(req.result); tx.onerror = tx.onabort = () => no(tx.error);
+  });
+}
+const sfxItems = () => library.filter(x => x.kind in KINDS);
+const picItems = () => library.filter(x => x.kind === "picture");
+const music = () => library.find(x => x.kind === "music");
+const guess = name => Object.keys(KINDS).find(k => KINDS[k].test(name)) || "boom";
+
+async function refreshLibrary() {
+  library = await store("readonly", s => s.getAll());
+  $("lib").innerHTML = "";
+  for (const item of library) {
+    const row = document.createElement("div"), type = document.createElement("select"), del = document.createElement("button");
+    for (const k of item.kind in KINDS ? Object.keys(KINDS) : [item.kind]) type.add(new Option(k, k));
+    type.value = item.kind;
+    type.onchange = async () => { await store("readwrite", s => s.put({ ...item, kind: type.value })); refreshLibrary(); };
+    del.textContent = "x"; del.type = "button";
+    del.onclick = async () => { await store("readwrite", s => s.delete(item.id)); refreshLibrary(); };
+    row.append(del, ` ${item.name} `, type); $("lib").append(row);
+  }
+}
+async function addSounds(files, isMusic, kind) {
+  try {
+    if (isMusic && music()) await store("readwrite", s => s.delete(music().id));
+    for (const f of files) await store("readwrite", s => s.add({ name: f.name, kind: kind || (isMusic ? "music" : guess(f.name)), blob: f }));
+    await refreshLibrary();
+  } catch { say("Hindi ma-save ang sound. Baka puno na ang storage."); }
+}
+$("sfx").onchange = e => { addSounds([...e.target.files], false); e.target.value = ""; };
+$("music").onchange = e => { addSounds([...e.target.files], true); e.target.value = ""; };
+$("pics").onchange = e => { addSounds([...e.target.files], false, "picture"); e.target.value = ""; };
+refreshLibrary().catch(() => say("Hindi gumagana ang sound library sa browser na ito."));
+
+function planSounds(clip) {
+  const plan = [], near = (t, gap) => plan.some(p => Math.abs(p.t - t) < gap);
+  keepParts(clip).forEach(([from], i) => { if (!i || !near(from, 2.5)) plan.push({ t: from, kind: i && $("style").value === "story" ? "camera" : "whoosh" }); });
+  // booms on the loudest moments, strongest first
+  const peaks = [];
+  for (let t = clip.s + 1; t < clip.e - 0.5; t += STEP) {
+    const v = levels[Math.floor(t / STEP)] || 0;
+    if (v > normal * 1.8) peaks.push({ t, v });
+  }
+  let strongest = null;
+  for (const p of peaks.sort((a, b) => b.v - a.v)) if (!near(p.t, 2.5)) { plan.push({ t: p.t, kind: "boom" }); strongest ??= p.t; }
+  if (strongest !== null && strongest - 1.2 > clip.s) plan.push({ t: strongest - 1.2, kind: "riser" });
+  const power = /^(money|secret|never|free|crazy|insane|best|worst|win|million|huge|wow|what|stop|grabe|pera)$/i;
+  for (const w of words)
+    if (w.s > clip.s && w.s < clip.e && (power.test(w.w.replace(/[^\p{L}]/gu, "")) || /[$\d]/.test(w.w)) && !near(w.s, 2.5)) plan.push({ t: w.s, kind: "pop" });
+  return plan.sort((a, b) => a.t - b.t);
+}
+
+function planEditor(clip) {
+  const box = document.createElement("details"), head = document.createElement("summary");
+  head.textContent = `Sound plan (${clip.plan.length}) - pwede mong palitan`;
+  box.append(head);
+  const used = {};
+  for (const ev of clip.plan) {
+    const row = document.createElement("div"), pick = document.createElement("select");
+    const matches = sfxItems().filter(x => x.kind === ev.kind);
+    pick.add(new Option("built-in " + ev.kind, "builtin"));
+    sfxItems().forEach(x => pick.add(new Option(x.name, x.id)));
+    pick.add(new Option("wala", "none"));
+    used[ev.kind] ??= Math.floor(Math.random() * 100);
+    pick.value = matches.length ? matches[used[ev.kind]++ % matches.length].id : "builtin";
+    ev.choice = pick.value; pick.onchange = () => ev.choice = pick.value;
+    row.append(`${(ev.t - clip.s).toFixed(1)}s ${ev.kind} `, pick); box.append(row);
+  }
+  return box;
+}
+
+// Built-in sounds are generated by code, so there is nothing to download or license.
+function synth(ctx, kind) {
+  const len = { whoosh: 0.4, boom: 0.7, pop: 0.12, riser: 1.2, camera: 0.18 }[kind], rate = ctx.sampleRate;
+  const buf = ctx.createBuffer(1, Math.floor(rate * len), rate), d = buf.getChannelData(0);
+  let phase = 0, low = 0;
+  for (let i = 0; i < d.length; i++) {
+    const x = i / d.length, noise = Math.random() * 2 - 1;
+    if (kind === "whoosh") { low += (noise - low) * (0.02 + 0.3 * Math.sin(Math.PI * x)); d[i] = low * Math.sin(Math.PI * x) * 0.7; }
+    if (kind === "boom") { phase += 2 * Math.PI * (110 - 75 * x) / rate; d[i] = Math.sin(phase) * Math.exp(-4 * x) * 0.9; }
+    if (kind === "pop") { phase += 2 * Math.PI * (500 + 700 * x) / rate; d[i] = Math.sin(phase) * (1 - x) * 0.4; }
+    if (kind === "camera") d[i] = noise * (x < 0.15 || (x > 0.5 && x < 0.65) ? 0.5 : 0.03) * (1 - x);
+    if (kind === "riser") { phase += 2 * Math.PI * (200 + 900 * x * x) / rate; d[i] = (Math.sin(phase) * 0.6 + noise * 0.4) * x * x * 0.35; }
+  }
+  return buf;
+}
+
+async function decodeSaved(ctx, ev) {
+  const item = library.find(x => x.id === +ev.choice);
+  return item ? decodeFile(ctx, item.blob, item.name) : synth(ctx, ev.kind);
+}
+const decodeFile = async (ctx, f, name) => {
+  try { return await ctx.decodeAudioData(await f.arrayBuffer()); }
+  catch { throw new Error("Hindi mabasa ang audio file: " + name); }
+};
+
+function play(ctx, buffer, out, volume, loop = false) {
+  const node = ctx.createBufferSource(), gain = ctx.createGain();
+  node.buffer = buffer; node.loop = loop; gain.gain.value = volume;
+  node.connect(gain).connect(out); node.start();
+  return gain;
+}
+
+// ---- faces -----------------------------------------------------------------
+let faceDetector;
+function loadFaces() {
+  return faceDetector ??= (async () => {
+    const base = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+    const lib = window.visionLib || await import(base + "/vision_bundle.mjs");
+    const wasm = await lib.FilesetResolver.forVisionTasks(base + "/wasm");
+    return lib.FaceDetector.createFromOptions(wasm, { runningMode: "IMAGE", baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite" } });
+  })().catch(e => { faceDetector = null; console.warn(e); return null; });
+}
+
+// centre of the biggest face (0..1 from the left), and how many faces there are
+function findFace(detector, video) {
+  const boxes = detector.detect(video).detections.map(d => d.boundingBox).sort((a, b) => b.width - a.width);
+  if (!boxes.length) return { count: 0 };
+  const count = boxes.filter(b => b.width > boxes[0].width * 0.6).length;
+  return { count, x: (boxes[0].originX + boxes[0].width / 2) / video.videoWidth };
+}
+
+// crop only when there is clearly ONE person for most of the clip
+async function chooseLayout(detector, video, clip) {
+  if ($("layout").value !== "auto") return $("layout").value;
+  if (!detector) return "blur";
+  let single = 0;
+  for (let i = 0; i < 8; i++) {
+    await seek(video, clip.s + (clip.e - clip.s) * (i + 0.5) / 8);
+    if (findFace(detector, video).count === 1) single++;
+  }
+  return single >= 5 ? "crop" : "blur";
+}
+
+// ---- rendering -------------------------------------------------------------
+function keepParts(clip) {
+  if (!$("jump").checked) return [[clip.s, clip.e]];
+  const parts = []; let start = clip.s, quietFrom = null;
+  for (let t = clip.s; t < clip.e; t += STEP) {
+    const spoken = words.some(w => t >= w.s - 0.08 && t <= w.e + 0.08);
+    const quiet = !spoken && levels[Math.floor(t / STEP)] < normal * 0.3;
+    if (quiet) quietFrom ??= t;
+    else if (quietFrom !== null) {
+      if (t - quietFrom > 0.35) { if (quietFrom - start > 0.1) parts.push([start, quietFrom]); start = t; }
+      quietFrom = null;
+    }
+  }
+  const end = quietFrom !== null && clip.e - quietFrom > 0.35 ? quietFrom : clip.e;
+  if (end - start > 0.1) parts.push([start, end]);
+  return parts.length ? parts : [[clip.s, clip.e]];
+}
+
+function groupWords(clip) {
+  const groups = []; let g = [];
+  for (const w of words.filter(w => w.e > clip.s && w.s < clip.e)) {
+    if (g.length && (g.length === 3 || w.s - g[g.length - 1].e > 0.6 || g.map(x => x.w).join(" ").length + w.w.length > 16)) { groups.push(g); g = []; }
+    g.push(w);
+  }
+  if (g.length) groups.push(g);
+  return groups;
+}
+
+const small = document.createElement("canvas"); small.width = 72; small.height = 128;
+
+const MONEY = /[$₱]|\d|^(money|win|won|free|cash|pera|bucks|dollars?|clips?)$/i;
+const ALERT = /^(never|stop|no|worst|lose|lost|banned|crazy|insane|today|grabe)$/i;
+const keyColor = w => { const x = w.replace(/[^\p{L}\p{N}$₱]/gu, ""); return MONEY.test(x) ? "#19e619" : ALERT.test(x) ? "#ff1f1f" : "#fff"; };
+
+function draw(ctx, video, t, groups) {
+  const W = 1080, H = 1920, vw = video.videoWidth, vh = video.videoHeight, clip = draw.clip;
+  const story = draw.style === "story";
+  // hard snap between framings, like a human editor cutting
+  const spoken = groups.findIndex(g => t <= g[g.length - 1].e + 0.25);
+  const beat = Math.floor(Math.max(spoken, 0) / 3) + draw.cut;
+  const zoom = [1, 1.18, 1.05, 1.3][beat % 4];
+  draw.x += (draw.target - draw.x) * 0.08;
+  // the part of the screen the video fills
+  const area = story ? { y: 400, h: 1100 } : { y: 0, h: H };
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, area.y, W, area.h); ctx.clip();
+  ctx.filter = "contrast(1.06) saturate(1.12)";
+  if (draw.layout === "crop" || story) {
+    const s = Math.max(W / vw, area.h / vh) * zoom, w = vw * s, hh = vh * s;
+    const left = Math.min(0, Math.max(W - w, W / 2 - draw.x * w));
+    ctx.drawImage(video, left, area.y + (area.h - hh) * 0.4, w, hh);
+  } else {
+    const sc = small.getContext("2d"), cover = Math.max(72 / vw, 128 / vh);
+    sc.drawImage(video, (72 - vw * cover) / 2, (128 - vh * cover) / 2, vw * cover, vh * cover);
+    ctx.drawImage(small, 0, 0, W, H);
+    ctx.fillStyle = "rgba(0,0,0,.35)"; ctx.fillRect(0, 0, W, H);
+    const s = Math.min(W / vw, H / vh) * zoom;
+    ctx.drawImage(video, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s);
+  }
+  ctx.filter = "none";
+  // green tint on money words, story style
+  const g = groups.find(g => t >= g[0].s && t <= g[g.length - 1].e + 0.25);
+  if (story && g && g.some(w => keyColor(w.w) === "#19e619" && t >= w.s && t < w.s + 0.5)) {
+    ctx.globalCompositeOperation = "multiply"; ctx.fillStyle = "#2bff2b"; ctx.fillRect(0, area.y, W, area.h);
+    ctx.globalCompositeOperation = "source-over";
+  }
+  ctx.restore();
+  // pictures pop up above the middle for 2 seconds
+  for (const p of draw.pictures) if (t >= p.t && t < p.t + 2) {
+    const k = Math.min(1, 0.6 + (t - p.t) * 4), s = Math.min(900 / p.image.width, 520 / p.image.height) * k;
+    ctx.drawImage(p.image, (W - p.image.width * s) / 2, 760 - p.image.height * s / 2, p.image.width * s, p.image.height * s);
+  }
+  title(ctx, clip.hook, story);
+  caption(ctx, t, g, story);
+  if (draw.tag) outlined(ctx, draw.tag, story ? 1620 : 1810, 52, "#fff", "bold", 900);
+}
+
+function outlined(ctx, text, y, size, color, style, max) {
+  const font = () => ctx.font = `${style} ${size}px Verdana,"Segoe UI",sans-serif`;
+  for (font(); ctx.measureText(text).width > max && size > 30; font()) size -= 4;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+  ctx.strokeStyle = "#000"; ctx.lineWidth = size * 0.2; ctx.strokeText(text, 540, y);
+  ctx.fillStyle = color; ctx.fillText(text, 540, y);
+}
+
+function title(ctx, hook, story) {
+  if (!hook.trim()) return;
+  let size = story ? 48 : 58;
+  const font = () => ctx.font = `bold ${size}px "Segoe UI",Arial,sans-serif`;
+  font();
+  const lines = [];
+  let line = "";
+  for (const word of (story ? hook.toUpperCase() : hook).trim().split(/\s+/)) {
+    if (line && ctx.measureText(line + " " + word).width > 880) { lines.push(line); line = word; }
+    else line = line ? line + " " + word : word;
+  }
+  lines.push(line);
+  ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  lines.slice(0, 3).forEach((text, i) => {
+    const w = Math.min(ctx.measureText(text).width, 940), y = (story ? 250 : 240) + i * size * 1.35, x = 540 - w / 2;
+    if (!story) {
+      ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.roundRect(x - 24, y - size * 0.72, w + 48, size * 1.44, 16); ctx.fill();
+      ctx.fillStyle = "#000"; ctx.fillText(text, x, y, 940);
+    } else {                                     // every third word in yellow
+      let cx = x;
+      text.split(" ").forEach((word, k) => {
+        ctx.fillStyle = k % 3 === 2 ? "#ffd60a" : "#fff"; ctx.fillText(word, cx, y);
+        cx += ctx.measureText(word + " ").width;
+      });
+    }
+  });
+}
+
+function caption(ctx, t, g, story) {
+  if (!g) return;
+  let i = 0; while (i + 1 < g.length && t >= g[i + 1].s) i++;
+  const first = i - (i % 2), pair = g.slice(first, first + 2);   // one or two words at a time
+  const text = pair.map(w => w.w).join(" ");
+  const color = pair.map(w => keyColor(w.w)).find(c => c !== "#fff") || "#fff";
+  const age = Math.max(t - pair[0].s, 0), pop = age < 0.1 ? 0.82 + age * 1.8 : 1;
+  ctx.save(); ctx.translate(540, story ? 1120 : 1450); ctx.scale(pop, pop); ctx.translate(-540, 0);
+  outlined(ctx, text, 0, story ? 66 : 108, color, story ? "italic bold" : "bold", 940);
+  ctx.restore();
+}
+
+const wait = (el, ev) => new Promise((ok, no) => {
+  el.addEventListener(ev, ok, { once: true });
+  el.addEventListener("error", () => no(new Error("Hindi ma-play ang video. Subukan ang MP4.")), { once: true });
+});
+async function seek(v, t) { if (Math.abs(v.currentTime - t) < 0.001) return; const p = wait(v, "seeked"); v.currentTime = t; await p; }
+
+async function render(clip) {
+  const canvas = $("stage"), ctx = canvas.getContext("2d"), video = document.createElement("video");
+  const audio = new AudioContext();
+  let rec, stream;
+  const src = URL.createObjectURL(file);
+  try {
+    video.src = src; video.playsInline = true;
+    await wait(video, "loadeddata");
+    const detector = $("layout").value === "blur" ? null : await loadFaces();
+    const layout = await chooseLayout(detector, video, clip);
+    say(`Layout: ${layout === "crop" ? "crop, sinusundan ang mukha" : "blurred background"}. HUWAG lumipat ng tab.`);
+    Object.assign(draw, { layout, x: 0.5, target: 0.5, clip, cut: 0, flash: 0, zoom: 1 });
+    let looked = 0;
+    const dest = audio.createMediaStreamDestination();
+    audio.createMediaElementSource(video).connect(dest);   // recorded, not played on speakers
+    const sounds = new Map();
+    for (const ev of clip.plan) {
+      if (ev.choice === "none") continue;
+      const key = ev.choice === "builtin" ? ev.kind : ev.choice;
+      if (!sounds.has(key)) sounds.set(key, ev.choice === "builtin" ? synth(audio, ev.kind) : await decodeSaved(audio, ev));
+    }
+    const song = music() ? await decodeFile(audio, music().blob, music().name) : null;
+    const pictures = [];
+    for (const item of picItems()) {
+      const key = item.name.replace(/\.[^.]+$/, "").toLowerCase();
+      const hit = words.find(w => w.s >= clip.s && w.s < clip.e && w.w.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "") === key);
+      if (hit) pictures.push({ t: hit.s, image: await createImageBitmap(item.blob) });
+    }
+    draw.pictures = pictures; draw.style = $("style").value; draw.tag = $("tag").value.trim();
+    const queue = clip.plan.filter(ev => ev.choice !== "none");
+    let bed = null;
+    const fire = now => {
+      while (queue.length && queue[0].t <= now) {
+        const ev = queue.shift();
+        play(audio, sounds.get(ev.choice === "builtin" ? ev.kind : ev.choice), dest, 0.7);
+        if (ev.kind === "boom") draw.flash = performance.now();
+      }
+      if (bed) {   // quieter while someone is talking
+        const talking = words.some(w => now >= w.s - 0.1 && now <= w.e + 0.2);
+        bed.gain.setTargetAtTime(+$("vol").value * (talking ? 0.5 : 1), audio.currentTime, 0.1);
+      }
+    };
+    await audio.resume();
+    stream = new MediaStream([...canvas.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+    const type = ["video/mp4;codecs=avc1.640028,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm"].find(t => MediaRecorder.isTypeSupported(t));
+    rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 8e6 });
+    const chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+    const groups = groupWords(clip);
+    canvas.hidden = false;
+    document.body.insertBefore(canvas, $("list"));
+    for (const [from, to] of keepParts(clip)) {
+      await seek(video, from);
+      await audio.resume();
+      draw.cut++;
+      if (layout === "crop" && detector) { const f = findFace(detector, video); if (f.count) draw.x = draw.target = f.x; }
+      draw(ctx, video, from, groups);
+      await video.play();
+      rec.state === "inactive" ? rec.start() : rec.resume();
+      if (song && !bed) bed = play(audio, song, dest, +$("vol").value, true);
+      await new Promise(ok => {
+        const tick = () => {
+          if (video.currentTime >= to || video.ended) return ok();
+          fire(video.currentTime);
+          if (layout === "crop" && detector && performance.now() - looked > 200) {
+            looked = performance.now();
+            const f = findFace(detector, video); if (f.count) draw.target = f.x;
+          }
+          draw(ctx, video, video.currentTime, groups);
+          requestAnimationFrame(tick);
+        };
+        tick();
+      });
+      video.pause(); rec.pause();
+      await audio.suspend();          // so music does not skip across a jump cut
+    }
+    const stopped = new Promise(ok => rec.onstop = ok);
+    rec.stop(); await stopped;
+    return { blob: new Blob(chunks, { type }), ext: type.startsWith("video/mp4") ? "mp4" : "webm" };
+  } finally {
+    if (rec && rec.state !== "inactive") rec.stop();
+    stream?.getTracks().forEach(t => t.stop());
+    video.pause(); URL.revokeObjectURL(src); audio.close(); canvas.hidden = true;
+  }
+}
+</script>
+</body>
+</html>
